@@ -237,16 +237,22 @@ if not st.session_state.auth_ok and _cookie_jar and not st.session_state.get("lo
         pass
 
 # ============================================================
-# RETOUR OAUTH LINKEDIN (?code&state) — traité avant la porte d'auth
+# RETOUR OAUTH LINKEDIN / GOOGLE (?code&state) — traité avant la porte d'auth
+# Le state Google est préfixé « g. » (gmail_oauth.est_state_gmail) : c'est lui
+# qui décide du routeur — les deux fournisseurs partagent le même redirect URI.
 # ============================================================
 try:
     import linkedin_oauth
+    import gmail_oauth
     _qp_code = st.query_params.get("code")
     _qp_err = st.query_params.get("error")
+    _qp_state = st.query_params.get("state")
+    _est_gmail = gmail_oauth.est_state_gmail(_qp_state)
     # VERROU anti-double-échange : un code OAuth ne doit être échangé qu'UNE fois.
     # Streamlit ré-exécute le script ; sans ce verrou, le 2e échange réutilise le
-    # code → LinkedIn renvoie 400 ET RÉVOQUE le jeton émis au 1er échange.
-    if _qp_err or (_qp_code and st.session_state.get("_li_done_code") != _qp_code):
+    # code → le fournisseur renvoie 400 ET RÉVOQUE le jeton émis au 1er échange.
+    _lock_key = "_gm_done_code" if _est_gmail else "_li_done_code"
+    if _qp_err or (_qp_code and st.session_state.get(_lock_key) != _qp_code):
         # Identité de la session courante (restaurée du cookie) — sert à lier le
         # retour OAuth au bon compte. user_id n'est résolu qu'ensuite : on le
         # récupère ici depuis l'email connecté si besoin.
@@ -257,20 +263,25 @@ try:
                 _sess_uid = _u["id"] if _u else None
             except Exception:
                 _sess_uid = None
-        # Le composant cookies est ASYNCHRONE : au 1er run après le retour LinkedIn,
+        # Le composant cookies est ASYNCHRONE : au 1er run après le retour OAuth,
         # la session peut ne pas être encore restaurée (_sess_uid inconnu). Dans ce
         # cas on NE consomme PAS le code (pas de verrou, pas d'échange) : on réessaie
         # au rerun suivant, une fois la session prête. Sinon la liaison C1 rejetterait
-        # à tort une reconnexion légitime. (Le cas d'erreur LinkedIn n'a pas besoin
-        # de session : on le traite tout de suite.)
+        # à tort une reconnexion légitime. (Le cas d'erreur n'a pas besoin de
+        # session : on le traite tout de suite.)
         if _qp_err or _sess_uid:
             if _qp_code:
-                st.session_state["_li_done_code"] = _qp_code   # verrou anti-double-échange
-            _res = linkedin_oauth.handle_callback(get_supabase_client(), session_user_id=_sess_uid)
-            if _res:
-                st.session_state["_li_oauth_msg"] = _res[1]
+                st.session_state[_lock_key] = _qp_code   # verrou anti-double-échange
+            if _est_gmail:
+                _res = gmail_oauth.handle_callback(get_supabase_client(), session_user_id=_sess_uid)
+                if _res:
+                    st.session_state["_gm_oauth_msg"] = _res[1]
+            else:
+                _res = linkedin_oauth.handle_callback(get_supabase_client(), session_user_id=_sess_uid)
+                if _res:
+                    st.session_state["_li_oauth_msg"] = _res[1]
 except Exception as _e:
-    st.session_state["_li_oauth_msg"] = f"Erreur callback LinkedIn : {str(_e)[:200]}"
+    st.session_state["_li_oauth_msg"] = f"Erreur callback OAuth : {str(_e)[:200]}"
 
 # ============================================================
 # PORTE D'AUTHENTIFICATION — pas d'accès sans connexion
@@ -292,10 +303,13 @@ if st.session_state.auth_ok and st.session_state.user_email and _cookies is not 
     except Exception:
         pass
 
-# Message de retour de connexion LinkedIn (OAuth)
+# Message de retour de connexion LinkedIn / Gmail (OAuth)
 _lim = st.session_state.pop("_li_oauth_msg", None)
 if _lim:
     (st.success if _lim.startswith("✅") else st.error)(_lim)
+_gmm = st.session_state.pop("_gm_oauth_msg", None)
+if _gmm:
+    (st.success if _gmm.startswith("✅") else st.error)(_gmm)
 
 # Message de retour après paiement Stripe (success_url / cancel_url)
 _ab = st.query_params.get("abonnement")
@@ -1782,8 +1796,9 @@ elif page == "📖 Guide":
          margin-bottom:1.2rem;color:#dceefb;">
       <strong>🚀 Bien démarrer — 3 réglages à faire UNE fois dans ⚙️ Paramètres :</strong><br>
       <b>1. 👤 Profil :</b> CV, mots-clés métier, ville, secteur — ça personnalise <u>tous</u> les agents.<br>
-      <b>2. 🔔 Notifications → Gmail d'envoi :</b> votre adresse Gmail + un mot de passe d'application.
-      <u>Obligatoire</u> pour que le <b>Copilote</b> postule par email (sinon il affiche « Gmail non configuré »).<br>
+      <b>2. 🔔 Notifications → Gmail d'envoi :</b> cliquez <b>« Connecter Gmail »</b> (1 clic, recommandé)
+      — ou collez un mot de passe d'application. <u>Obligatoire</u> pour que le <b>Copilote</b>
+      postule par email (sinon il affiche « Gmail non configuré »).<br>
       <b>3. 🔗 LinkedIn :</b> connectez votre compte en 1 clic — pour publier vos posts automatiquement.<br>
       <hr style="border-color:rgba(255,255,255,.12);margin:.6rem 0">
       <strong>Ensuite :</strong>
@@ -2769,8 +2784,45 @@ elif page == "⚙️ Paramètres":
         st.subheader("📧 Gmail d'envoi (Copilote — postuler par email)")
         st.markdown("""
 Le **Copilote** envoie vos candidatures (lettre + CV) **depuis VOTRE Gmail**, pour que les
-**réponses arrivent dans VOTRE boîte**. Il faut donc votre adresse Gmail + un **mot de passe
-d'application** (Google l'exige pour les apps tierces — votre mot de passe habituel ne marche pas).
+**réponses arrivent dans VOTRE boîte**.
+""")
+        # ── Option A (recommandée) : connexion Gmail en 1 clic (OAuth) ─────────
+        # Le Copilote envoie alors via l'API Gmail (agents/gmail_api.py), sans
+        # mot de passe d'application. Le mot de passe reste le repli (option B).
+        import gmail_oauth as _gmo
+        if _gmo.is_configured():
+            _gm = _gmo.get_status(db, st.session_state.user_id) if st.session_state.user_id \
+                else {"connected": False, "address": ""}
+            if _gm.get("connected"):
+                _ad = f" (**{_gm['address']}**)" if _gm.get("address") else ""
+                st.success(f"🔗 Gmail connecté{_ad} — le Copilote envoie via l'API Gmail, "
+                           "sans mot de passe d'application.")
+                _c1, _c2 = st.columns(2)
+                with _c1:
+                    st.link_button("🔄 Reconnecter Gmail",
+                                   _gmo.build_authorize_url(st.session_state.user_id),
+                                   use_container_width=True)
+                with _c2:
+                    if st.button("🔌 Déconnecter Gmail", use_container_width=True,
+                                 key="gm_disconnect"):
+                        if _gmo.deconnecter(db, st.session_state.user_id):
+                            st.success("Gmail déconnecté (le repli mot de passe reste actif "
+                                       "s'il est configuré).")
+                            st.rerun()
+                        else:
+                            st.error("Erreur lors de la déconnexion.")
+            else:
+                st.info("**Le plus simple (recommandé)** : connectez votre Gmail en 1 clic — "
+                        "aucun mot de passe d'application à créer. GetJobAI ne demande que le "
+                        "droit d'**envoyer** des emails (jamais de lecture).")
+                st.link_button("🔗 Connecter Gmail (1 clic)",
+                               _gmo.build_authorize_url(st.session_state.user_id),
+                               use_container_width=True, type="primary")
+            st.markdown("---")
+            st.markdown("**Option B (repli)** — mot de passe d'application :")
+        st.markdown("""
+Il faut votre adresse Gmail + un **mot de passe d'application** (Google l'exige pour les
+apps tierces — votre mot de passe habituel ne marche pas).
 
 **Créer un mot de passe d'application (2 min) :**
 1. Activez la **validation en 2 étapes** : https://myaccount.google.com/security
@@ -2786,7 +2838,8 @@ d'application** (Google l'exige pour les apps tierces — votre mot de passe hab
             placeholder="●●●● déjà enregistré ●●●●" if _has_pwd else "abcd efgh ijkl mnop",
             key="cfg_gmail_pwd")
         st.caption("✅ Mot de passe déjà enregistré (laissez vide pour le garder)." if _has_pwd
-                   else "❌ Aucun mot de passe — le Copilote ne peut pas encore envoyer d'email.")
+                   else "❌ Aucun mot de passe d'application — utilisez « Connecter Gmail » "
+                        "ci-dessus, ou créez-en un ici.")
         if st.button("💾 Enregistrer mon Gmail d'envoi", type="primary", key="save_gmail"):
             if not _g_addr.strip():
                 st.error("Entrez votre adresse Gmail.")
