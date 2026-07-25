@@ -7,3 +7,12 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.0
+      # ── Connexion Gmail (OAuth, bouton « Connecter Gmail ») ──────────────
+      # À renseigner dans le dashboard Render (Google Cloud Console → OAuth
+      # client web, redirect = l'URL de l'app). Voir gmail_oauth.py.
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: GOOGLE_REDIRECT_URI
+        sync: false
